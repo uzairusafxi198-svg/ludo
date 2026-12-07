@@ -1,5 +1,5 @@
+
 import json
-import os
 import time
 import uuid
 import streamlit as st
@@ -12,7 +12,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# --- Real-Time Multiplayer Room Store (via Streamlit cache_resource + query params) ---
+# --- Real-Time Multiplayer Room Store (Shared across all connected Streamlit sessions) ---
 @st.cache_resource
 def get_room_store():
     return {}
@@ -32,7 +32,7 @@ def create_room(host_name: str, preset: str, difficulty: str) -> dict:
     if preset == "adj":
         players = [
             {"color": "red", "name": host_name or "Abuzar", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "human", "joined": True},
-            {"color": "green", "name": "Invited Player", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
+            {"color": "green", "name": "Waiting for Friend...", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
             {"color": "yellow", "name": "CPU Yellow", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
             {"color": "blue", "name": "CPU Blue", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
         ]
@@ -40,7 +40,7 @@ def create_room(host_name: str, preset: str, difficulty: str) -> dict:
         players = [
             {"color": "red", "name": host_name or "Abuzar", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "human", "joined": True},
             {"color": "green", "name": "CPU Green", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
-            {"color": "yellow", "name": "Invited Player", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
+            {"color": "yellow", "name": "Waiting for Friend...", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
             {"color": "blue", "name": "CPU Blue", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
         ]
 
@@ -54,7 +54,7 @@ def create_room(host_name: str, preset: str, difficulty: str) -> dict:
         "consecutiveSixes": 0,
         "phase": "WAIT_ROLL",
         "winners": [],
-        "logs": [f"Room {room_id} created by {host_name or 'Abuzar'}. Share invite code to join!"],
+        "logs": [{"msg": f"Room {room_id} created by {host_name or 'Abuzar'}. Share invite code!", "color": "#38bdf8"}],
         "version": 1,
         "updated_at": time.time(),
     }
@@ -69,37 +69,39 @@ def join_room(room_id: str, guest_name: str):
         return None, "Room code not found or expired."
     for p in room["players"]:
         if p.get("slot_type") == "invite" and not p.get("joined"):
-            p["name"] = (guest_name or "").strip() or "Guest Player"
+            p["name"] = (guest_name or "").strip() or "Invited Friend"
             p["isCPU"] = False
             p["joined"] = True
-            room["logs"].insert(0, f"{p['name']} joined the real-time match ({p['color'].upper()})!")
+            room["logs"].insert(0, {"msg": f"{p['name']} joined the match ({p['color'].upper()})!", "color": f"var(--{p['color']})"})
             room["version"] += 1
             room["updated_at"] = time.time()
             return room, None
-    return room, "Invite seat already taken — joining as live spectator/sync."
+    return room, "Invite seat already filled — joined as live spectator."
 
-def sync_room_state(room_id: str, state_payload: dict):
-    room_id = (room_id or "").strip().upper()
-    room = ROOMS.get(room_id)
-    if not room:
-        return None
-    incoming_ver = state_payload.get("version", 0)
+def apply_action_to_room(room_id: str, action: dict):
+    room = ROOMS.get((room_id or "").strip().upper())
+    if not room or not isinstance(action, dict):
+        return room
+    incoming_ver = action.get("version", 0)
     if incoming_ver >= room.get("version", 0):
-        room["players"] = state_payload.get("players", room["players"])
-        room["currentTurn"] = state_payload.get("currentTurn", room["currentTurn"])
-        room["diceValue"] = state_payload.get("diceValue", room["diceValue"])
-        room["consecutiveSixes"] = state_payload.get("consecutiveSixes", room["consecutiveSixes"])
-        room["phase"] = state_payload.get("phase", room["phase"])
-        room["winners"] = state_payload.get("winners", room["winners"])
-        if "logs" in state_payload and isinstance(state_payload["logs"], list):
-            room["logs"] = state_payload["logs"][:60]
+        for key in ("players", "currentTurn", "diceValue", "consecutiveSixes", "phase", "winners", "logs"):
+            if key in action:
+                room[key] = action[key]
         room["version"] = incoming_ver + 1
         room["updated_at"] = time.time()
     return room
 
-# Read query params for invite links (?room=XXXXXX)
+# Query parameter handling for invite links (?room=XXXXXX) and client state push (?sync=...)
 qp = st.query_params
 initial_room_code = qp.get("room", "").upper()
+
+if "sync_payload" in qp and initial_room_code in ROOMS:
+    try:
+        parsed_sync = json.loads(qp["sync_payload"])
+        apply_action_to_room(initial_room_code, parsed_sync)
+    except Exception:
+        pass
+    del st.query_params["sync_payload"]
 
 st.markdown(
     """
@@ -140,22 +142,10 @@ st.markdown(
             margin-top: 0.3rem;
             font-weight: 700;
         }
-        .mp-bar {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            align-items: center;
-            justify-content: space-between;
-            background: rgba(15, 23, 42, 0.85);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: 14px;
-            padding: 10px 14px;
-            margin-bottom: 10px;
-        }
     </style>
     <div class="abuzar-hero">
         <h1 class="abuzar-title">ABUZAR</h1>
-        <div class="abuzar-subtitle">4-Player Ludo Arena &bull; Local, CPU &amp; Real-Time Invite Multiplayer</div>
+        <div class="abuzar-subtitle">4-Player Ludo Arena &bull; 2 Physical / Invite Players vs 2 CPU</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -166,11 +156,15 @@ if "mp_room_id" not in st.session_state:
 if "mp_role" not in st.session_state:
     st.session_state.mp_role = "guest" if initial_room_code else "local"
 
-# Real-Time Multiplayer Invite & Room Controls
-with st.expander("🌐 Real-Time Multiplayer & Friend Invite", expanded=bool(initial_room_code)):
-    c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1])
+# Real-Time Multiplayer Invite & Room Lobby
+with st.expander("🌐 Real-Time Multiplayer & Friend Invite Lobby", expanded=bool(initial_room_code or st.session_state.mp_room_id)):
+    c1, c2, c3, c4 = st.columns([2, 1.6, 1.4, 1])
     with c1:
-        mp_name = st.text_input("Your Display Name", value="Abuzar" if not initial_room_code else "Friend", key="mp_name_input")
+        mp_name = st.text_input(
+            "Your Player Name",
+            value="Abuzar" if not initial_room_code else "Friend",
+            key="mp_name_input",
+        )
     with c2:
         mp_preset = st.selectbox(
             "Seat Layout",
@@ -179,32 +173,36 @@ with st.expander("🌐 Real-Time Multiplayer & Friend Invite", expanded=bool(ini
             key="mp_preset_select",
         )
     with c3:
-        mp_diff = st.selectbox("CPU Difficulty", options=["easy", "medium", "hard"], index=1, key="mp_diff_select")
+        mp_diff = st.selectbox("CPU AI Difficulty", options=["easy", "medium", "hard"], index=1, key="mp_diff_select")
     with c4:
         st.write("")
         st.write("")
-        if st.button("➕ Create Room", use_container_width=True):
+        if st.button("➕ Create Invite Room", use_container_width=True):
             room = create_room(mp_name, mp_preset, mp_diff)
             st.session_state.mp_room_id = room["room_id"]
             st.session_state.mp_role = "host"
             st.query_params["room"] = room["room_id"]
             st.rerun()
 
-    j1, j2, j3 = st.columns([2, 2, 1])
+    j1, j2, j3 = st.columns([1.6, 2.4, 1])
     with j1:
         join_code_input = st.text_input(
-            "Invite Room Code",
+            "Enter Invite Room Code",
             value=st.session_state.mp_room_id,
             max_chars=6,
-            placeholder="e.g. A1B2C3",
+            placeholder="e.g. 9F4A2C",
             key="mp_join_code",
         ).upper()
     with j2:
         if st.session_state.mp_room_id and st.session_state.mp_room_id in ROOMS:
             active_code = st.session_state.mp_room_id
-            st.text_input("Shareable Invite Link (?room=...)", value=f"?room={active_code}", disabled=True)
+            st.text_input(
+                "Shareable Invite Link (append to your app URL)",
+                value=f"?room={active_code}",
+                disabled=True,
+            )
         else:
-            st.text_input("Invite Link Status", value="No active online room (Local Mode)", disabled=True)
+            st.text_input("Connection Mode", value="Local Pass-and-Play (Create or Join a Room to play online)", disabled=True)
     with j3:
         st.write("")
         st.write("")
@@ -219,34 +217,39 @@ with st.expander("🌐 Real-Time Multiplayer & Friend Invite", expanded=bool(ini
                 if err:
                     st.warning(err)
                 else:
-                    st.success(f"Connected to Room {room['room_id']}!")
+                    st.success(f"Joined Room {room['room_id']}!")
                 st.rerun()
 
 active_room_id = st.session_state.mp_room_id if st.session_state.mp_room_id in ROOMS else ""
 active_room_data = ROOMS.get(active_room_id) if active_room_id else None
 
-if active_room_id:
-    top_l, top_r = st.columns([3, 1])
-    with top_l:
-        st.info(
-            f"🟢 **Live Room Active:** `{active_room_id}` | Role: **{st.session_state.mp_role.upper()}** | "
-            f"Invite a friend with Room Code **`{active_room_id}`** or URL parameter **`?room={active_room_id}`**."
-        )
-    with top_r:
-        if st.button("🔄 Sync Now", use_container_width=True):
-            st.rerun()
-        if st.button("🚪 Leave Room", use_container_width=True):
-            st.session_state.mp_room_id = ""
-            st.session_state.mp_role = "local"
-            if "room" in st.query_params:
-                del st.query_params["room"]
-            st.rerun()
+@st.fragment(run_every=2 if active_room_id else None)
+def render_live_ludo_arena():
+    room_snapshot = ROOMS.get(active_room_id) if active_room_id else None
 
-initial_room_json = json.dumps(active_room_data) if active_room_data else "null"
-mp_role_json = json.dumps(st.session_state.mp_role)
-room_id_json = json.dumps(active_room_id)
+    if active_room_id and room_snapshot:
+        col_status, col_actions = st.columns([3.2, 1])
+        with col_status:
+            p_summary = " | ".join(
+                f"{p['color'].upper()}: {p['name']}" for p in room_snapshot["players"]
+            )
+            st.info(
+                f"🟢 **LIVE MULTIPLAYER ROOM `{active_room_id}`** (Role: **{st.session_state.mp_role.upper()}**) — "
+                f"Invite Code: **`{active_room_id}`** | {p_summary}"
+            )
+        with col_actions:
+            if st.button("🚪 Leave Online Room", use_container_width=True):
+                st.session_state.mp_room_id = ""
+                st.session_state.mp_role = "local"
+                if "room" in st.query_params:
+                    del st.query_params["room"]
+                st.rerun()
 
-LUDO_HTML = f"""
+    initial_room_json = json.dumps(room_snapshot) if room_snapshot else "null"
+    mp_role_json = json.dumps(st.session_state.mp_role)
+    room_id_json = json.dumps(active_room_id)
+
+    ludo_html = f"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -932,12 +935,14 @@ LUDO_HTML = f"""
   const setupModal = document.getElementById('setupModal');
   const winnerBanner = document.getElementById('winnerBanner');
 
-  // BroadcastChannel for instant same-browser tab real-time sync + parent bridge
+  // Persist & synchronize room state across tabs (BroadcastChannel + localStorage fallback + Streamlit query sync)
+  const STORAGE_KEY = ACTIVE_ROOM_ID ? `abuzar_room_${{ACTIVE_ROOM_ID}}` : null;
   const bc = typeof BroadcastChannel !== 'undefined' && ACTIVE_ROOM_ID
     ? new BroadcastChannel(`abuzar_ludo_${{ACTIVE_ROOM_ID}}`) : null;
 
   function pushRoomState() {{
     if (!IS_ONLINE) return;
+    roomVersion += 1;
     const payload = {{
       room_id: ACTIVE_ROOM_ID,
       version: roomVersion,
@@ -950,7 +955,15 @@ LUDO_HTML = f"""
       logs: logHistory
     }};
     if (bc) bc.postMessage(payload);
-    window.parent.postMessage({{ type: 'ABUZAR_LUDO_SYNC', room_id: ACTIVE_ROOM_ID, state: payload }}, '*');
+    if (STORAGE_KEY) {{
+      try {{ localStorage.setItem(STORAGE_KEY, JSON.stringify(payload)); }} catch (e) {{}}
+    }}
+    try {{
+      const parentUrl = new URL(window.parent.location.href);
+      parentUrl.searchParams.set('room', ACTIVE_ROOM_ID);
+      parentUrl.searchParams.set('sync_payload', JSON.stringify(payload));
+      window.parent.history.replaceState(null, '', parentUrl.toString());
+    }} catch (e) {{}}
   }}
 
   if (bc) {{
@@ -961,8 +974,17 @@ LUDO_HTML = f"""
     }};
   }}
 
+  window.addEventListener('storage', (ev) => {{
+    if (STORAGE_KEY && ev.key === STORAGE_KEY && ev.newValue) {{
+      try {{
+        const s = JSON.parse(ev.newValue);
+        if (s && (s.version || 0) > roomVersion) applyRemoteState(s);
+      }} catch (e) {{}}
+    }}
+  }});
+
   function applyRemoteState(s) {{
-    roomVersion = s.version || roomVersion;
+    roomVersion = Math.max(roomVersion, s.version || 1);
     players = s.players || players;
     currentTurn = s.currentTurn ?? currentTurn;
     diceValue = s.diceValue ?? diceValue;
@@ -970,12 +992,14 @@ LUDO_HTML = f"""
     phase = s.phase || phase;
     winners = s.winners || winners;
     if (Array.isArray(s.logs)) {{
-      logHistory = s.logs;
+      logHistory = s.logs.map(item => typeof item === 'string' ? {{ msg: item, color: '#38bdf8' }} : item);
       renderLogs();
     }}
     if (diceValue) setDicePips(diceValue, diceValue === 6);
     renderPlayers();
-    renderTokens(phase === 'SELECT_TOKEN' ? getMovableTokens(players[currentTurn], diceValue) : []);
+    const movable = phase === 'SELECT_TOKEN' ? getMovableTokens(players[currentTurn], diceValue) : [];
+    renderTokens(movable);
+    updateTurnBanner();
     if (phase === 'GAME_OVER') showWinnerScreen();
   }}
 
@@ -1087,7 +1111,34 @@ LUDO_HTML = f"""
     if (!IS_ONLINE) return true;
     if (MP_ROLE === 'host') return player.slot_type === 'human';
     if (MP_ROLE === 'guest') return player.slot_type === 'invite';
-    return true;
+    return false;
+  }}
+
+  function updateTurnBanner() {{
+    const p = players[currentTurn];
+    if (!p) return;
+    const controllable = canCurrentUserControl(p);
+    if (phase === 'GAME_OVER') {{
+      rollBtn.disabled = true;
+      diceBtn.disabled = true;
+      statusEl.textContent = `Match Complete!`;
+    }} else if (p.isCPU) {{
+      rollBtn.disabled = true;
+      diceBtn.disabled = true;
+      statusEl.textContent = `${{p.name}} (CPU) turn...`;
+    }} else if (phase === 'WAIT_ROLL') {{
+      rollBtn.disabled = !controllable;
+      diceBtn.disabled = !controllable;
+      statusEl.textContent = controllable
+        ? `${{p.name}}'s turn — Roll dice or press Space`
+        : `Waiting for ${{p.name}} to roll...`;
+    }} else if (phase === 'SELECT_TOKEN') {{
+      rollBtn.disabled = true;
+      diceBtn.disabled = true;
+      statusEl.textContent = controllable
+        ? `${{p.name}}: Tap a glowing token (+${{diceValue}})`
+        : `Waiting for ${{p.name}} to move (+${{diceValue}})...`;
+    }}
   }}
 
   function renderTokens(movableIndices = []) {{
@@ -1138,7 +1189,7 @@ LUDO_HTML = f"""
       const statusText = rankIdx !== -1 ? `🏆 #${{rankIdx + 1}}` : `${{homeCount}}/4 Home`;
 
       let badgeClass = p.isCPU ? 'cpu' : 'human';
-      let badgeLabel = p.isCPU ? 'CPU' : (p.slot_type === 'invite' && !p.joined ? 'Invite Seat' : 'Human');
+      let badgeLabel = p.isCPU ? 'CPU' : (p.slot_type === 'invite' ? (p.joined ? 'Friend' : 'Invite Open') : 'Host');
       if (p.slot_type === 'invite' && !p.joined) badgeClass = 'invite';
 
       row.innerHTML = `
@@ -1176,10 +1227,8 @@ LUDO_HTML = f"""
   function startTurn() {{
     if (winners.length >= 3) {{
       phase = 'GAME_OVER';
-      statusEl.textContent = `Match Complete!`;
-      rollBtn.disabled = true;
-      diceBtn.disabled = true;
       renderPlayers();
+      updateTurnBanner();
       showWinnerScreen();
       pushRoomState();
       return;
@@ -1195,25 +1244,12 @@ LUDO_HTML = f"""
     diceValue = null;
     renderPlayers();
     renderTokens();
-
-    const controllable = canCurrentUserControl(p);
-    if (p.isCPU) {{
-      rollBtn.disabled = true;
-      diceBtn.disabled = true;
-      statusEl.textContent = `${{p.name}} (CPU) rolling...`;
-      if (!IS_ONLINE || MP_ROLE === 'host') {{
-        setTimeout(handleRoll, delay(620));
-      }}
-    }} else if (controllable) {{
-      rollBtn.disabled = false;
-      diceBtn.disabled = false;
-      statusEl.textContent = `${{p.name}}'s turn — Roll dice or press Space`;
-    }} else {{
-      rollBtn.disabled = true;
-      diceBtn.disabled = true;
-      statusEl.textContent = `Waiting for ${{p.name}} to roll...`;
-    }}
+    updateTurnBanner();
     pushRoomState();
+
+    if (p.isCPU && (!IS_ONLINE || MP_ROLE === 'host')) {{
+      setTimeout(handleRoll, delay(620));
+    }}
   }}
 
   function nextPlayer() {{
@@ -1484,7 +1520,19 @@ LUDO_HTML = f"""
   }});
 
   document.getElementById('startMatchBtn').addEventListener('click', startNewMatch);
-  document.getElementById('playAgainBtn').addEventListener('click', startNewMatch);
+  document.getElementById('playAgainBtn').addEventListener('click', () => {{
+    if (IS_ONLINE) {{
+      players.forEach(p => {{ p.tokens = [-1, -1, -1, -1]; }});
+      winners = [];
+      currentTurn = 0;
+      consecutiveSixes = 0;
+      winnerBanner.classList.add('hidden');
+      addLog('Rematch started!', '#38bdf8');
+      startTurn();
+    }} else {{
+      startNewMatch();
+    }}
+  }});
   document.getElementById('bannerSetupBtn').addEventListener('click', () => {{
     winnerBanner.classList.add('hidden');
     setupModal.classList.remove('hidden');
@@ -1535,7 +1583,10 @@ LUDO_HTML = f"""
       difficulty.charAt(0).toUpperCase() + difficulty.slice(1) + ' AI';
     document.getElementById('playersCardTitle').textContent = `Live Room ${{ACTIVE_ROOM_ID}}`;
     applyRemoteState(INITIAL_ROOM);
-    startTurn();
+
+    if (players[currentTurn]?.isCPU && MP_ROLE === 'host' && phase === 'WAIT_ROLL') {{
+      setTimeout(handleRoll, delay(620));
+    }}
   }}
 }})();
 </script>
@@ -1543,4 +1594,6 @@ LUDO_HTML = f"""
 </html>
 """
 
-components.html(LUDO_HTML, height=710, scrolling=False)
+    components.html(ludo_html, height=710, scrolling=False)
+
+render_live_ludo_arena()
