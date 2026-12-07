@@ -1,3 +1,7 @@
+import json
+import os
+import time
+import uuid
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -7,6 +11,95 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+# --- Real-Time Multiplayer Room Store (via Streamlit cache_resource + query params) ---
+@st.cache_resource
+def get_room_store():
+    return {}
+
+ROOMS = get_room_store()
+ROOM_TTL_SECONDS = 60 * 60 * 6  # 6 hours
+
+def cleanup_stale_rooms():
+    now = time.time()
+    expired = [rid for rid, r in ROOMS.items() if now - r.get("updated_at", now) > ROOM_TTL_SECONDS]
+    for rid in expired:
+        del ROOMS[rid]
+
+def create_room(host_name: str, preset: str, difficulty: str) -> dict:
+    cleanup_stale_rooms()
+    room_id = uuid.uuid4().hex[:6].upper()
+    if preset == "adj":
+        players = [
+            {"color": "red", "name": host_name or "Abuzar", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "human", "joined": True},
+            {"color": "green", "name": "Invited Player", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
+            {"color": "yellow", "name": "CPU Yellow", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
+            {"color": "blue", "name": "CPU Blue", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
+        ]
+    else:
+        players = [
+            {"color": "red", "name": host_name or "Abuzar", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "human", "joined": True},
+            {"color": "green", "name": "CPU Green", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
+            {"color": "yellow", "name": "Invited Player", "isCPU": False, "tokens": [-1, -1, -1, -1], "slot_type": "invite", "joined": False},
+            {"color": "blue", "name": "CPU Blue", "isCPU": True, "tokens": [-1, -1, -1, -1], "slot_type": "cpu", "joined": True},
+        ]
+
+    room = {
+        "room_id": room_id,
+        "preset": preset,
+        "difficulty": difficulty,
+        "players": players,
+        "currentTurn": 0,
+        "diceValue": None,
+        "consecutiveSixes": 0,
+        "phase": "WAIT_ROLL",
+        "winners": [],
+        "logs": [f"Room {room_id} created by {host_name or 'Abuzar'}. Share invite code to join!"],
+        "version": 1,
+        "updated_at": time.time(),
+    }
+    ROOMS[room_id] = room
+    return room
+
+def join_room(room_id: str, guest_name: str):
+    cleanup_stale_rooms()
+    room_id = (room_id or "").strip().upper()
+    room = ROOMS.get(room_id)
+    if not room:
+        return None, "Room code not found or expired."
+    for p in room["players"]:
+        if p.get("slot_type") == "invite" and not p.get("joined"):
+            p["name"] = (guest_name or "").strip() or "Guest Player"
+            p["isCPU"] = False
+            p["joined"] = True
+            room["logs"].insert(0, f"{p['name']} joined the real-time match ({p['color'].upper()})!")
+            room["version"] += 1
+            room["updated_at"] = time.time()
+            return room, None
+    return room, "Invite seat already taken — joining as live spectator/sync."
+
+def sync_room_state(room_id: str, state_payload: dict):
+    room_id = (room_id or "").strip().upper()
+    room = ROOMS.get(room_id)
+    if not room:
+        return None
+    incoming_ver = state_payload.get("version", 0)
+    if incoming_ver >= room.get("version", 0):
+        room["players"] = state_payload.get("players", room["players"])
+        room["currentTurn"] = state_payload.get("currentTurn", room["currentTurn"])
+        room["diceValue"] = state_payload.get("diceValue", room["diceValue"])
+        room["consecutiveSixes"] = state_payload.get("consecutiveSixes", room["consecutiveSixes"])
+        room["phase"] = state_payload.get("phase", room["phase"])
+        room["winners"] = state_payload.get("winners", room["winners"])
+        if "logs" in state_payload and isinstance(state_payload["logs"], list):
+            room["logs"] = state_payload["logs"][:60]
+        room["version"] = incoming_ver + 1
+        room["updated_at"] = time.time()
+    return room
+
+# Read query params for invite links (?room=XXXXXX)
+qp = st.query_params
+initial_room_code = qp.get("room", "").upper()
 
 st.markdown(
     """
@@ -47,16 +140,113 @@ st.markdown(
             margin-top: 0.3rem;
             font-weight: 700;
         }
+        .mp-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(15, 23, 42, 0.85);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 14px;
+            padding: 10px 14px;
+            margin-bottom: 10px;
+        }
     </style>
     <div class="abuzar-hero">
         <h1 class="abuzar-title">ABUZAR</h1>
-        <div class="abuzar-subtitle">4-Player Ludo Arena &bull; 2 Physical Players vs 2 CPU</div>
+        <div class="abuzar-subtitle">4-Player Ludo Arena &bull; Local, CPU &amp; Real-Time Invite Multiplayer</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-LUDO_HTML = """
+if "mp_room_id" not in st.session_state:
+    st.session_state.mp_room_id = initial_room_code if initial_room_code else ""
+if "mp_role" not in st.session_state:
+    st.session_state.mp_role = "guest" if initial_room_code else "local"
+
+# Real-Time Multiplayer Invite & Room Controls
+with st.expander("🌐 Real-Time Multiplayer & Friend Invite", expanded=bool(initial_room_code)):
+    c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1])
+    with c1:
+        mp_name = st.text_input("Your Display Name", value="Abuzar" if not initial_room_code else "Friend", key="mp_name_input")
+    with c2:
+        mp_preset = st.selectbox(
+            "Seat Layout",
+            options=["diag", "adj"],
+            format_func=lambda x: "Diagonal (Red & Yellow)" if x == "diag" else "Side-by-Side (Red & Green)",
+            key="mp_preset_select",
+        )
+    with c3:
+        mp_diff = st.selectbox("CPU Difficulty", options=["easy", "medium", "hard"], index=1, key="mp_diff_select")
+    with c4:
+        st.write("")
+        st.write("")
+        if st.button("➕ Create Room", use_container_width=True):
+            room = create_room(mp_name, mp_preset, mp_diff)
+            st.session_state.mp_room_id = room["room_id"]
+            st.session_state.mp_role = "host"
+            st.query_params["room"] = room["room_id"]
+            st.rerun()
+
+    j1, j2, j3 = st.columns([2, 2, 1])
+    with j1:
+        join_code_input = st.text_input(
+            "Invite Room Code",
+            value=st.session_state.mp_room_id,
+            max_chars=6,
+            placeholder="e.g. A1B2C3",
+            key="mp_join_code",
+        ).upper()
+    with j2:
+        if st.session_state.mp_room_id and st.session_state.mp_room_id in ROOMS:
+            active_code = st.session_state.mp_room_id
+            st.text_input("Shareable Invite Link (?room=...)", value=f"?room={active_code}", disabled=True)
+        else:
+            st.text_input("Invite Link Status", value="No active online room (Local Mode)", disabled=True)
+    with j3:
+        st.write("")
+        st.write("")
+        if st.button("🔗 Join Room", use_container_width=True):
+            room, err = join_room(join_code_input, mp_name)
+            if err and not room:
+                st.error(err)
+            else:
+                st.session_state.mp_room_id = room["room_id"]
+                st.session_state.mp_role = "guest"
+                st.query_params["room"] = room["room_id"]
+                if err:
+                    st.warning(err)
+                else:
+                    st.success(f"Connected to Room {room['room_id']}!")
+                st.rerun()
+
+active_room_id = st.session_state.mp_room_id if st.session_state.mp_room_id in ROOMS else ""
+active_room_data = ROOMS.get(active_room_id) if active_room_id else None
+
+if active_room_id:
+    top_l, top_r = st.columns([3, 1])
+    with top_l:
+        st.info(
+            f"🟢 **Live Room Active:** `{active_room_id}` | Role: **{st.session_state.mp_role.upper()}** | "
+            f"Invite a friend with Room Code **`{active_room_id}`** or URL parameter **`?room={active_room_id}`**."
+        )
+    with top_r:
+        if st.button("🔄 Sync Now", use_container_width=True):
+            st.rerun()
+        if st.button("🚪 Leave Room", use_container_width=True):
+            st.session_state.mp_room_id = ""
+            st.session_state.mp_role = "local"
+            if "room" in st.query_params:
+                del st.query_params["room"]
+            st.rerun()
+
+initial_room_json = json.dumps(active_room_data) if active_room_data else "null"
+mp_role_json = json.dumps(st.session_state.mp_role)
+room_id_json = json.dumps(active_room_id)
+
+LUDO_HTML = f"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -64,25 +254,21 @@ LUDO_HTML = """
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>ABUZAR Ludo</title>
 <style>
-  :root {
+  :root {{
     --red: #ef4444;
     --red-dark: #991b1b;
-    --red-glow: rgba(239, 68, 68, 0.45);
     --red-light: #fee2e2;
 
     --green: #22c55e;
     --green-dark: #166534;
-    --green-glow: rgba(34, 197, 94, 0.45);
     --green-light: #dcfce7;
 
     --yellow: #eab308;
     --yellow-dark: #854d0e;
-    --yellow-glow: rgba(234, 179, 8, 0.45);
     --yellow-light: #fef9c3;
 
     --blue: #3b82f6;
     --blue-dark: #1e40af;
-    --blue-glow: rgba(59, 130, 246, 0.45);
     --blue-light: #dbeafe;
 
     --bg: #070b14;
@@ -91,11 +277,11 @@ LUDO_HTML = """
     --border: rgba(255, 255, 255, 0.12);
     --text: #f8fafc;
     --muted: #94a3b8;
-  }
+  }}
 
-  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  * {{ box-sizing: border-box; margin: 0; padding: 0; user-select: none; }}
 
-  body {
+  body {{
     font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
     background: radial-gradient(circle at 50% 0%, #131c31 0%, var(--bg) 75%);
     color: var(--text);
@@ -104,35 +290,34 @@ LUDO_HTML = """
     align-items: flex-start;
     min-height: 100vh;
     padding: 8px;
-  }
+  }}
 
-  .app-shell {
+  .app-shell {{
     display: grid;
     grid-template-columns: minmax(320px, 600px) 340px;
     gap: 18px;
     width: 100%;
     max-width: 960px;
     align-items: start;
-  }
+  }}
 
-  @media (max-width: 900px) {
-    .app-shell {
+  @media (max-width: 900px) {{
+    .app-shell {{
       grid-template-columns: 1fr;
       max-width: 580px;
-    }
-  }
+    }}
+  }}
 
-  /* Board Frame */
-  .board-card {
+  .board-card {{
     background: linear-gradient(145deg, #1e293b, #0f172a);
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 22px;
     padding: 14px;
     box-shadow: 0 24px 55px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255,255,255,0.12);
     position: relative;
-  }
+  }}
 
-  .board {
+  .board {{
     display: grid;
     grid-template-columns: repeat(15, 1fr);
     grid-template-rows: repeat(15, 1fr);
@@ -144,19 +329,18 @@ LUDO_HTML = """
     overflow: hidden;
     position: relative;
     box-shadow: inset 0 0 18px rgba(15, 23, 42, 0.14);
-  }
+  }}
 
-  .cell {
+  .cell {{
     border: 0.6px solid #cbd5e1;
     position: relative;
     display: flex;
     justify-content: center;
     align-items: center;
     background: #ffffff;
-  }
+  }}
 
-  /* Colored Yards */
-  .yard {
+  .yard {{
     grid-column: span 6;
     grid-row: span 6;
     padding: 13%;
@@ -165,13 +349,13 @@ LUDO_HTML = """
     align-items: center;
     border: 1px solid rgba(0,0,0,0.18);
     position: relative;
-  }
-  .yard-red { background: linear-gradient(135deg, #f87171, var(--red) 55%, var(--red-dark)); }
-  .yard-green { background: linear-gradient(135deg, #4ade80, var(--green) 55%, var(--green-dark)); }
-  .yard-yellow { background: linear-gradient(135deg, #fde047, var(--yellow) 55%, var(--yellow-dark)); }
-  .yard-blue { background: linear-gradient(135deg, #60a5fa, var(--blue) 55%, var(--blue-dark)); }
+  }}
+  .yard-red {{ background: linear-gradient(135deg, #f87171, var(--red) 55%, var(--red-dark)); }}
+  .yard-green {{ background: linear-gradient(135deg, #4ade80, var(--green) 55%, var(--green-dark)); }}
+  .yard-yellow {{ background: linear-gradient(135deg, #fde047, var(--yellow) 55%, var(--yellow-dark)); }}
+  .yard-blue {{ background: linear-gradient(135deg, #60a5fa, var(--blue) 55%, var(--blue-dark)); }}
 
-  .yard-inner {
+  .yard-inner {{
     background: #ffffff;
     width: 100%;
     height: 100%;
@@ -182,23 +366,22 @@ LUDO_HTML = """
     gap: 15%;
     padding: 15%;
     box-shadow: 0 8px 18px rgba(0,0,0,0.22), inset 0 2px 6px rgba(0,0,0,0.08);
-  }
+  }}
 
-  .yard-slot {
+  .yard-slot {{
     border-radius: 50%;
     position: relative;
     display: flex;
     justify-content: center;
     align-items: center;
     box-shadow: inset 0 2px 5px rgba(0,0,0,0.15);
-  }
-  .yard-red .yard-slot { background: var(--red-light); border: 2.5px solid var(--red); }
-  .yard-green .yard-slot { background: var(--green-light); border: 2.5px solid var(--green); }
-  .yard-yellow .yard-slot { background: var(--yellow-light); border: 2.5px solid var(--yellow); }
-  .yard-blue .yard-slot { background: var(--blue-light); border: 2.5px solid var(--blue); }
+  }}
+  .yard-red .yard-slot {{ background: var(--red-light); border: 2.5px solid var(--red); }}
+  .yard-green .yard-slot {{ background: var(--green-light); border: 2.5px solid var(--green); }}
+  .yard-yellow .yard-slot {{ background: var(--yellow-light); border: 2.5px solid var(--yellow); }}
+  .yard-blue .yard-slot {{ background: var(--blue-light); border: 2.5px solid var(--blue); }}
 
-  /* Center Home */
-  .center-home {
+  .center-home {{
     grid-column: 7 / span 3;
     grid-row: 7 / span 3;
     position: relative;
@@ -211,9 +394,9 @@ LUDO_HTML = """
     );
     border: 1.5px solid #334155;
     box-shadow: inset 0 0 14px rgba(0,0,0,0.35);
-  }
+  }}
 
-  .center-badge {
+  .center-badge {{
     position: absolute;
     inset: 25%;
     background: radial-gradient(circle at 35% 35%, #1e293b, #020617);
@@ -228,37 +411,28 @@ LUDO_HTML = """
     border: 2px solid #ffffff;
     box-shadow: 0 4px 10px rgba(0,0,0,0.5);
     z-index: 4;
-  }
+  }}
 
-  .home-finished-dots {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    z-index: 3;
-  }
+  .bg-red {{ background: linear-gradient(145deg, #f87171, var(--red)); }}
+  .bg-green {{ background: linear-gradient(145deg, #4ade80, var(--green)); }}
+  .bg-yellow {{ background: linear-gradient(145deg, #facc15, var(--yellow)); }}
+  .bg-blue {{ background: linear-gradient(145deg, #60a5fa, var(--blue)); }}
 
-  /* Track Colors & Arrows */
-  .bg-red { background: linear-gradient(145deg, #f87171, var(--red)); }
-  .bg-green { background: linear-gradient(145deg, #4ade80, var(--green)); }
-  .bg-yellow { background: linear-gradient(145deg, #facc15, var(--yellow)); }
-  .bg-blue { background: linear-gradient(145deg, #60a5fa, var(--blue)); }
-
-  .safe-star::after {
+  .safe-star::after {{
     content: "★";
     color: rgba(15, 23, 42, 0.34);
     font-size: 16px;
     font-weight: bold;
     pointer-events: none;
-  }
+  }}
   .bg-red.safe-star::after,
   .bg-green.safe-star::after,
-  .bg-blue.safe-star::after {
+  .bg-blue.safe-star::after {{
     color: rgba(255, 255, 255, 0.92);
     text-shadow: 0 1px 2px rgba(0,0,0,0.35);
-  }
+  }}
 
-  /* 3D Glossy Tokens */
-  .token {
+  .token {{
     width: 76%;
     height: 76%;
     max-width: 28px;
@@ -275,64 +449,59 @@ LUDO_HTML = """
     display: flex;
     justify-content: center;
     align-items: center;
-  }
+  }}
 
-  .token::after {
+  .token::after {{
     content: "";
     width: 44%;
     height: 44%;
     border-radius: 50%;
     background: rgba(255,255,255,0.5);
-    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
-  }
+  }}
 
-  .token-red { background: radial-gradient(circle at 32% 28%, #fca5a5, var(--red) 45%, var(--red-dark)); }
-  .token-green { background: radial-gradient(circle at 32% 28%, #86efac, var(--green) 45%, var(--green-dark)); }
-  .token-yellow { background: radial-gradient(circle at 32% 28%, #fef08a, var(--yellow) 45%, var(--yellow-dark)); }
-  .token-blue { background: radial-gradient(circle at 32% 28%, #93c5fd, var(--blue) 45%, var(--blue-dark)); }
+  .token-red {{ background: radial-gradient(circle at 32% 28%, #fca5a5, var(--red) 45%, var(--red-dark)); }}
+  .token-green {{ background: radial-gradient(circle at 32% 28%, #86efac, var(--green) 45%, var(--green-dark)); }}
+  .token-yellow {{ background: radial-gradient(circle at 32% 28%, #fef08a, var(--yellow) 45%, var(--yellow-dark)); }}
+  .token-blue {{ background: radial-gradient(circle at 32% 28%, #93c5fd, var(--blue) 45%, var(--blue-dark)); }}
 
-  .token.movable {
+  .token.movable {{
     cursor: pointer;
     animation: pulseToken 0.75s infinite alternate;
     z-index: 28;
-  }
-  .token.movable:hover {
-    filter: brightness(1.12);
-  }
+  }}
 
-  @keyframes pulseToken {
-    from {
+  @keyframes pulseToken {{
+    from {{
       transform: scale(1.06) translateY(-1px);
       box-shadow: 0 0 0 3px #ffffff, 0 0 12px #fbbf24, 0 5px 10px rgba(0,0,0,0.5);
-    }
-    to {
+    }}
+    to {{
       transform: scale(1.25) translateY(-3px);
       box-shadow: 0 0 0 4px #fef08a, 0 0 20px #f59e0b, 0 8px 14px rgba(0,0,0,0.6);
-    }
-  }
+    }}
+  }}
 
-  .cluster-1 { transform: translate(-24%, -24%) scale(0.8); }
-  .cluster-2 { transform: translate(24%, -24%) scale(0.8); }
-  .cluster-3 { transform: translate(-24%, 24%) scale(0.8); }
-  .cluster-4 { transform: translate(24%, 24%) scale(0.8); }
+  .cluster-1 {{ transform: translate(-24%, -24%) scale(0.8); }}
+  .cluster-2 {{ transform: translate(24%, -24%) scale(0.8); }}
+  .cluster-3 {{ transform: translate(-24%, 24%) scale(0.8); }}
+  .cluster-4 {{ transform: translate(24%, 24%) scale(0.8); }}
 
-  /* Side Panel */
-  .side-panel {
+  .side-panel {{
     display: flex;
     flex-direction: column;
     gap: 12px;
-  }
+  }}
 
-  .card {
+  .card {{
     background: var(--panel);
     backdrop-filter: blur(10px);
     border: 1px solid var(--border);
     border-radius: 18px;
     padding: 14px;
     box-shadow: 0 12px 28px rgba(0,0,0,0.35);
-  }
+  }}
 
-  .card-title {
+  .card-title {{
     font-size: 11.5px;
     text-transform: uppercase;
     letter-spacing: 0.1em;
@@ -342,15 +511,15 @@ LUDO_HTML = """
     display: flex;
     justify-content: space-between;
     align-items: center;
-  }
+  }}
 
-  .player-list {
+  .player-list {{
     display: flex;
     flex-direction: column;
     gap: 7px;
-  }
+  }}
 
-  .player-row {
+  .player-row {{
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -359,35 +528,34 @@ LUDO_HTML = """
     background: var(--panel-alt);
     border: 1.5px solid rgba(255,255,255,0.06);
     transition: all 0.2s ease;
-  }
+  }}
 
-  .player-row.active {
+  .player-row.active {{
     background: rgba(30, 41, 59, 0.98);
     border-color: #fbbf24;
     box-shadow: 0 0 16px rgba(251, 191, 36, 0.18);
     transform: translateX(3px);
-  }
+  }}
 
-  .p-info {
+  .p-info {{
     display: flex;
     align-items: center;
     gap: 8px;
-  }
+  }}
 
-  .p-dot {
+  .p-dot {{
     width: 14px;
     height: 14px;
     border-radius: 50%;
     border: 2px solid #fff;
-    box-shadow: 0 0 8px rgba(255,255,255,0.3);
-  }
+  }}
 
-  .p-name {
+  .p-name {{
     font-weight: 700;
     font-size: 13.5px;
-  }
+  }}
 
-  .p-badge {
+  .p-badge {{
     font-size: 10px;
     padding: 2px 6px;
     border-radius: 6px;
@@ -395,76 +563,50 @@ LUDO_HTML = """
     text-transform: uppercase;
     background: rgba(255,255,255,0.1);
     color: #cbd5e1;
-  }
+  }}
 
-  .p-badge.human { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
-  .p-badge.cpu { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; }
+  .p-badge.human {{ background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }}
+  .p-badge.cpu {{ background: rgba(168, 85, 247, 0.2); color: #d8b4fe; }}
+  .p-badge.invite {{ background: rgba(251, 191, 36, 0.22); color: #fde047; }}
 
-  .p-score {
+  .p-score {{
     font-size: 12px;
     font-weight: 800;
     color: #e2e8f0;
-  }
+  }}
 
-  /* 3D Pip Dice */
-  .dice-area {
+  .dice-area {{
     display: flex;
     align-items: center;
     gap: 14px;
-  }
+  }}
 
-  .dice-3d-btn {
+  .dice-3d-btn {{
     width: 74px;
     height: 74px;
     background: linear-gradient(145deg, #ffffff, #e2e8f0);
     border-radius: 16px;
     border: 2px solid #cbd5e1;
-    box-shadow:
-      0 8px 0 #94a3b8,
-      0 14px 22px rgba(0,0,0,0.45),
-      inset 0 2px 4px #ffffff;
+    box-shadow: 0 8px 0 #94a3b8, 0 14px 22px rgba(0,0,0,0.45), inset 0 2px 4px #ffffff;
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     grid-template-rows: repeat(3, 1fr);
     padding: 10px;
     cursor: pointer;
-    transition: transform 0.12s ease, box-shadow 0.12s ease;
     flex-shrink: 0;
-  }
+  }}
+  .dice-3d-btn:disabled {{ cursor: not-allowed; opacity: 0.78; }}
+  .dice-3d-btn.rolling {{ animation: tumbleDice 0.32s infinite; }}
 
-  .dice-3d-btn:hover:not(:disabled) {
-    transform: translateY(-2px);
-    box-shadow:
-      0 10px 0 #94a3b8,
-      0 16px 26px rgba(0,0,0,0.5),
-      inset 0 2px 4px #ffffff;
-  }
+  @keyframes tumbleDice {{
+    0% {{ transform: rotate(0deg) scale(1.06); }}
+    25% {{ transform: rotate(-16deg) scale(1.12); }}
+    50% {{ transform: rotate(15deg) scale(1.06); }}
+    75% {{ transform: rotate(-12deg) scale(1.12); }}
+    100% {{ transform: rotate(0deg) scale(1.06); }}
+  }}
 
-  .dice-3d-btn:active:not(:disabled) {
-    transform: translateY(5px);
-    box-shadow:
-      0 3px 0 #94a3b8,
-      0 6px 12px rgba(0,0,0,0.4);
-  }
-
-  .dice-3d-btn:disabled {
-    cursor: not-allowed;
-    opacity: 0.78;
-  }
-
-  .dice-3d-btn.rolling {
-    animation: tumbleDice 0.32s infinite;
-  }
-
-  @keyframes tumbleDice {
-    0% { transform: rotate(0deg) scale(1.06); }
-    25% { transform: rotate(-16deg) scale(1.12); }
-    50% { transform: rotate(15deg) scale(1.06); }
-    75% { transform: rotate(-12deg) scale(1.12); }
-    100% { transform: rotate(0deg) scale(1.06); }
-  }
-
-  .pip {
+  .pip {{
     width: 11px;
     height: 11px;
     border-radius: 50%;
@@ -472,33 +614,28 @@ LUDO_HTML = """
     align-self: center;
     justify-self: center;
     opacity: 0;
-    box-shadow: inset 0 1px 2px rgba(255,255,255,0.35);
-    transition: opacity 0.08s ease;
-  }
-  .pip.active { opacity: 1; }
-  .pip.red-pip { background: radial-gradient(circle at 30% 30%, #f87171, #b91c1c); }
+  }}
+  .pip.active {{ opacity: 1; }}
+  .pip.red-pip {{ background: radial-gradient(circle at 30% 30%, #f87171, #b91c1c); }}
 
-  .turn-controls {
+  .turn-controls {{
     flex: 1;
     display: flex;
     flex-direction: column;
     gap: 7px;
-  }
+  }}
 
-  .turn-status {
+  .turn-status {{
     font-size: 13px;
     font-weight: 700;
     color: #f1f5f9;
     line-height: 1.35;
     min-height: 34px;
-  }
+  }}
 
-  .btn-row {
-    display: flex;
-    gap: 6px;
-  }
+  .btn-row {{ display: flex; gap: 6px; }}
 
-  .btn {
+  .btn {{
     padding: 9px 12px;
     border: none;
     border-radius: 10px;
@@ -508,28 +645,25 @@ LUDO_HTML = """
     transition: all 0.15s ease;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-  }
+  }}
 
-  .btn-primary {
+  .btn-primary {{
     flex: 1;
     background: linear-gradient(135deg, #3b82f6, #1d4ed8);
     color: #fff;
     box-shadow: 0 4px 14px rgba(37, 99, 235, 0.45);
-  }
-  .btn-primary:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.08); }
-  .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; box-shadow: none; }
+  }}
+  .btn-primary:disabled {{ opacity: 0.4; cursor: not-allowed; }}
 
-  .btn-secondary {
+  .btn-secondary {{
     background: rgba(255,255,255,0.09);
     color: #e2e8f0;
     font-size: 11px;
     padding: 6px 9px;
-  }
-  .btn-secondary:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
-  .btn-secondary:disabled { opacity: 0.35; cursor: not-allowed; }
+  }}
+  .btn-secondary:disabled {{ opacity: 0.35; cursor: not-allowed; }}
 
-  /* Feed */
-  .log-feed {
+  .log-feed {{
     height: 115px;
     overflow-y: auto;
     font-size: 12px;
@@ -537,17 +671,16 @@ LUDO_HTML = """
     flex-direction: column;
     gap: 5px;
     padding-right: 4px;
-  }
-  .log-item {
+  }}
+  .log-item {{
     padding: 5px 8px;
     border-radius: 7px;
     background: rgba(9, 13, 22, 0.7);
     color: #cbd5e1;
     border-left: 3px solid #64748b;
-  }
+  }}
 
-  /* Winner Banner Overlay */
-  .winner-banner {
+  .winner-banner {{
     position: absolute;
     inset: 14px;
     border-radius: 14px;
@@ -561,17 +694,16 @@ LUDO_HTML = """
     padding: 24px;
     z-index: 50;
     gap: 12px;
-  }
-  .winner-banner h2 {
+  }}
+  .winner-banner h2 {{
     font-size: 28px;
     font-weight: 900;
     background: linear-gradient(90deg, #fde047, #f59e0b);
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
-  }
+  }}
 
-  /* Setup Modal */
-  .modal-backdrop {
+  .modal-backdrop {{
     position: fixed;
     inset: 0;
     background: rgba(2, 6, 23, 0.86);
@@ -581,33 +713,31 @@ LUDO_HTML = """
     align-items: center;
     z-index: 100;
     padding: 16px;
-  }
+  }}
 
-  .modal {
+  .modal {{
     background: #162033;
     border: 1px solid rgba(255,255,255,0.16);
     border-radius: 22px;
     padding: 22px;
     width: 100%;
     max-width: 440px;
-    box-shadow: 0 25px 55px rgba(0,0,0,0.65);
-  }
+  }}
 
-  .modal h2 { font-size: 21px; margin-bottom: 4px; font-weight: 900; }
-  .modal p { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+  .modal h2 {{ font-size: 21px; margin-bottom: 4px; font-weight: 900; }}
+  .modal p {{ font-size: 13px; color: var(--muted); margin-bottom: 16px; }}
 
-  .form-group { margin-bottom: 12px; }
-  .form-group label {
+  .form-group {{ margin-bottom: 12px; }}
+  .form-group label {{
     display: block;
     font-size: 11.5px;
     font-weight: 800;
     color: #cbd5e1;
     margin-bottom: 5px;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
+  }}
 
-  select, input[type="text"] {
+  select, input[type="text"] {{
     width: 100%;
     padding: 9px 11px;
     border-radius: 10px;
@@ -616,21 +746,15 @@ LUDO_HTML = """
     color: #fff;
     font-size: 13px;
     font-weight: 600;
-  }
+  }}
 
-  .grid-2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-
-  .hidden { display: none !important; }
+  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
+  .hidden {{ display: none !important; }}
 </style>
 </head>
 <body>
 
 <div class="app-shell">
-  <!-- 15x15 Board -->
   <div class="board-card">
     <div id="board" class="board"></div>
     <div id="winnerBanner" class="winner-banner hidden">
@@ -644,34 +768,27 @@ LUDO_HTML = """
     </div>
   </div>
 
-  <!-- Right Panel -->
   <div class="side-panel">
     <div class="card">
       <div class="card-title">
         <span>Dice &amp; Turn</span>
         <div style="display:flex; gap:5px;">
-          <button id="speedToggle" class="btn btn-secondary" title="Toggle Animation Speed">⚡ 1x</button>
-          <button id="soundToggle" class="btn btn-secondary" title="Toggle Sound">🔊</button>
+          <button id="speedToggle" class="btn btn-secondary">⚡ 1x</button>
+          <button id="soundToggle" class="btn btn-secondary">🔊</button>
           <button id="openSetupBtn" class="btn btn-secondary">⚙ Setup</button>
         </div>
       </div>
       <div class="dice-area">
         <button id="diceBtn" class="dice-3d-btn" disabled aria-label="Roll Dice">
-          <span class="pip" data-p="0"></span>
-          <span class="pip" data-p="1"></span>
-          <span class="pip" data-p="2"></span>
-          <span class="pip" data-p="3"></span>
-          <span class="pip" data-p="4"></span>
-          <span class="pip" data-p="5"></span>
-          <span class="pip" data-p="6"></span>
-          <span class="pip" data-p="7"></span>
-          <span class="pip" data-p="8"></span>
+          <span class="pip" data-p="0"></span><span class="pip" data-p="1"></span><span class="pip" data-p="2"></span>
+          <span class="pip" data-p="3"></span><span class="pip" data-p="4"></span><span class="pip" data-p="5"></span>
+          <span class="pip" data-p="6"></span><span class="pip" data-p="7"></span><span class="pip" data-p="8"></span>
         </button>
         <div class="turn-controls">
           <div id="turnStatus" class="turn-status">Open setup to begin</div>
           <div class="btn-row">
             <button id="rollBtn" class="btn btn-primary" disabled>Roll Dice</button>
-            <button id="undoBtn" class="btn btn-secondary" disabled title="Undo Last Human Move">↩ Undo</button>
+            <button id="undoBtn" class="btn btn-secondary" disabled>↩ Undo</button>
           </div>
         </div>
       </div>
@@ -679,7 +796,7 @@ LUDO_HTML = """
 
     <div class="card">
       <div class="card-title">
-        <span>Players (2 Human + 2 CPU)</span>
+        <span id="playersCardTitle">Players (2 Human + 2 CPU)</span>
         <span id="diffBadge" class="p-badge">Medium AI</span>
       </div>
       <div id="playerList" class="player-list"></div>
@@ -692,20 +809,17 @@ LUDO_HTML = """
   </div>
 </div>
 
-<!-- Match Configuration Modal -->
 <div id="setupModal" class="modal-backdrop">
   <div class="modal">
     <h2>ABUZAR Ludo Setup</h2>
     <p>2 Physical Players vs 2 Automatic CPU Players</p>
-
     <div class="form-group">
-      <label>Seat Layout (2 Human + 2 CPU)</label>
+      <label>Seat Layout</label>
       <select id="seatPreset">
         <option value="diag">Diagonal: Red &amp; Yellow (Human) vs Green &amp; Blue (CPU)</option>
         <option value="adj">Side-by-Side: Red &amp; Green (Human) vs Yellow &amp; Blue (CPU)</option>
       </select>
     </div>
-
     <div class="grid-2">
       <div class="form-group">
         <label id="p1Label">Player 1 (Red)</label>
@@ -716,7 +830,6 @@ LUDO_HTML = """
         <input type="text" id="p2Name" value="Player 2" maxlength="14" />
       </div>
     </div>
-
     <div class="form-group">
       <label>CPU AI Difficulty</label>
       <select id="aiDifficulty">
@@ -725,21 +838,22 @@ LUDO_HTML = """
         <option value="hard">Hard — Threat Avoidance &amp; Rush Strategy</option>
       </select>
     </div>
-
-    <button id="startMatchBtn" class="btn btn-primary" style="width:100%; margin-top:6px;">
-      Start Match
-    </button>
+    <button id="startMatchBtn" class="btn btn-primary" style="width:100%; margin-top:6px;">Start Match</button>
   </div>
 </div>
 
 <script>
-(() => {
-  // --- Web Audio SFX ---
+(() => {{
+  const INITIAL_ROOM = {initial_room_json};
+  const MP_ROLE = {mp_role_json};
+  const ACTIVE_ROOM_ID = {room_id_json};
+  const IS_ONLINE = Boolean(INITIAL_ROOM && ACTIVE_ROOM_ID);
+
   let soundEnabled = true;
   let fastMode = false;
   const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 
-  function playTone(freq, type = 'sine', duration = 0.09, vol = 0.14) {
+  function playTone(freq, type = 'sine', duration = 0.09, vol = 0.14) {{
     if (!soundEnabled) return;
     if (audioCtx.state === 'suspended') audioCtx.resume();
     const osc = audioCtx.createOscillator();
@@ -752,20 +866,19 @@ LUDO_HTML = """
     gain.connect(audioCtx.destination);
     osc.start();
     osc.stop(audioCtx.currentTime + duration);
-  }
+  }}
 
-  const sfx = {
+  const sfx = {{
     roll: () => playTone(340, 'triangle', 0.07, 0.12),
     step: () => playTone(540, 'sine', 0.055, 0.1),
-    deploy: () => { playTone(440, 'sine', 0.09); setTimeout(() => playTone(660, 'sine', 0.14), 85); },
-    capture: () => { playTone(210, 'sawtooth', 0.13, 0.17); setTimeout(() => playTone(140, 'sawtooth', 0.18, 0.17), 100); },
-    home: () => { [523, 659, 784].forEach((f, i) => setTimeout(() => playTone(f, 'triangle', 0.14, 0.14), i * 75)); },
-    win: () => { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => playTone(f, 'triangle', 0.24, 0.18), i * 105)); }
-  };
+    deploy: () => {{ playTone(440, 'sine', 0.09); setTimeout(() => playTone(660, 'sine', 0.14), 85); }},
+    capture: () => {{ playTone(210, 'sawtooth', 0.13, 0.17); setTimeout(() => playTone(140, 'sawtooth', 0.18, 0.17), 100); }},
+    home: () => {{ [523, 659, 784].forEach((f, i) => setTimeout(() => playTone(f, 'triangle', 0.14, 0.14), i * 75)); }},
+    win: () => {{ [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => playTone(f, 'triangle', 0.24, 0.18), i * 105)); }}
+  }};
 
   const delay = (ms) => fastMode ? Math.max(40, Math.round(ms * 0.45)) : ms;
 
-  // --- 15x15 Board Geometry ---
   const MAIN_TRACK = [
     [6,1],[6,2],[6,3],[6,4],[6,5],
     [5,6],[4,6],[3,6],[2,6],[1,6],[0,6],
@@ -781,39 +894,33 @@ LUDO_HTML = """
     [7,0],[6,0]
   ];
 
-  const HOME_STRETCH = {
+  const HOME_STRETCH = {{
     red:    [[7,1],[7,2],[7,3],[7,4],[7,5]],
     green:  [[1,7],[2,7],[3,7],[4,7],[5,7]],
     yellow: [[7,13],[7,12],[7,11],[7,10],[7,9]],
     blue:   [[13,7],[12,7],[11,7],[10,7],[9,7]]
-  };
+  }};
 
-  const START_OFFSETS = { red: 0, green: 13, yellow: 26, blue: 39 };
+  const START_OFFSETS = {{ red: 0, green: 13, yellow: 26, blue: 39 }};
   const SAFE_INDICES = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
+  const PIP_MAP = {{
+    1: [4], 2: [2, 6], 3: [2, 4, 6],
+    4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8]
+  }};
 
-  // 3x3 grid pip positions for values 1..6
-  const PIP_MAP = {
-    1: [4],
-    2: [2, 6],
-    3: [2, 4, 6],
-    4: [0, 2, 6, 8],
-    5: [0, 2, 4, 6, 8],
-    6: [0, 2, 3, 5, 6, 8]
-  };
-
-  // State
   let players = [];
   let currentTurn = 0;
   let diceValue = null;
   let consecutiveSixes = 0;
-  let phase = 'SETUP'; // SETUP | WAIT_ROLL | ANIMATING | SELECT_TOKEN | GAME_OVER
+  let phase = 'SETUP';
   let difficulty = 'medium';
   let winners = [];
+  let roomVersion = 1;
+  let logHistory = [];
   let lastSnapshot = null;
-  let cellMap = {};
-  let yardSlotMap = {};
+  let cellMap = {{}};
+  let yardSlotMap = {{}};
 
-  // DOM
   const boardEl = document.getElementById('board');
   const diceBtn = document.getElementById('diceBtn');
   const pipEls = Array.from(document.querySelectorAll('.pip'));
@@ -825,34 +932,81 @@ LUDO_HTML = """
   const setupModal = document.getElementById('setupModal');
   const winnerBanner = document.getElementById('winnerBanner');
 
-  function setDicePips(val, isSix = false) {
+  // BroadcastChannel for instant same-browser tab real-time sync + parent bridge
+  const bc = typeof BroadcastChannel !== 'undefined' && ACTIVE_ROOM_ID
+    ? new BroadcastChannel(`abuzar_ludo_${{ACTIVE_ROOM_ID}}`) : null;
+
+  function pushRoomState() {{
+    if (!IS_ONLINE) return;
+    const payload = {{
+      room_id: ACTIVE_ROOM_ID,
+      version: roomVersion,
+      players,
+      currentTurn,
+      diceValue,
+      consecutiveSixes,
+      phase,
+      winners,
+      logs: logHistory
+    }};
+    if (bc) bc.postMessage(payload);
+    window.parent.postMessage({{ type: 'ABUZAR_LUDO_SYNC', room_id: ACTIVE_ROOM_ID, state: payload }}, '*');
+  }}
+
+  if (bc) {{
+    bc.onmessage = (ev) => {{
+      const s = ev.data;
+      if (!s || (s.version || 0) <= roomVersion) return;
+      applyRemoteState(s);
+    }};
+  }}
+
+  function applyRemoteState(s) {{
+    roomVersion = s.version || roomVersion;
+    players = s.players || players;
+    currentTurn = s.currentTurn ?? currentTurn;
+    diceValue = s.diceValue ?? diceValue;
+    consecutiveSixes = s.consecutiveSixes ?? consecutiveSixes;
+    phase = s.phase || phase;
+    winners = s.winners || winners;
+    if (Array.isArray(s.logs)) {{
+      logHistory = s.logs;
+      renderLogs();
+    }}
+    if (diceValue) setDicePips(diceValue, diceValue === 6);
+    renderPlayers();
+    renderTokens(phase === 'SELECT_TOKEN' ? getMovableTokens(players[currentTurn], diceValue) : []);
+    if (phase === 'GAME_OVER') showWinnerScreen();
+  }}
+
+  function setDicePips(val, isSix = false) {{
     const active = PIP_MAP[val] || [];
-    pipEls.forEach((pip, idx) => {
+    pipEls.forEach((pip, idx) => {{
       pip.classList.toggle('active', active.includes(idx));
       pip.classList.toggle('red-pip', isSix || val === 1);
-    });
-  }
+    }});
+  }}
 
-  function buildBoardDOM() {
+  function buildBoardDOM() {{
     boardEl.innerHTML = '';
-    cellMap = {};
-    yardSlotMap = {};
+    cellMap = {{}};
+    yardSlotMap = {{}};
 
-    for (let r = 0; r < 15; r++) {
-      for (let c = 0; c < 15; c++) {
-        if (r < 6 && c < 6) { if (r === 0 && c === 0) createYard('red'); continue; }
-        if (r < 6 && c >= 9) { if (r === 0 && c === 9) createYard('green'); continue; }
-        if (r >= 9 && c < 6) { if (r === 9 && c === 0) createYard('blue'); continue; }
-        if (r >= 9 && c >= 9) { if (r === 9 && c === 9) createYard('yellow'); continue; }
-        if (r >= 6 && r <= 8 && c >= 6 && c <= 8) {
-          if (r === 6 && c === 6) {
+    for (let r = 0; r < 15; r++) {{
+      for (let c = 0; c < 15; c++) {{
+        if (r < 6 && c < 6) {{ if (r === 0 && c === 0) createYard('red'); continue; }}
+        if (r < 6 && c >= 9) {{ if (r === 0 && c === 9) createYard('green'); continue; }}
+        if (r >= 9 && c < 6) {{ if (r === 9 && c === 0) createYard('blue'); continue; }}
+        if (r >= 9 && c >= 9) {{ if (r === 9 && c === 9) createYard('yellow'); continue; }}
+        if (r >= 6 && r <= 8 && c >= 6 && c <= 8) {{
+          if (r === 6 && c === 6) {{
             const center = document.createElement('div');
             center.className = 'center-home';
             center.innerHTML = '<div class="center-badge">HOME</div>';
             boardEl.appendChild(center);
-          }
+          }}
           continue;
-        }
+        }}
 
         const cell = document.createElement('div');
         cell.className = 'cell';
@@ -869,173 +1023,209 @@ LUDO_HTML = """
         if (r === 7 && c >= 9 && c <= 13) cell.classList.add('bg-yellow');
         if (c === 7 && r >= 9 && r <= 13) cell.classList.add('bg-blue');
 
-        if ((r === 2 && c === 6) || (r === 6 && c === 12) || (r === 12 && c === 8) || (r === 8 && c === 2)) {
+        if ((r === 2 && c === 6) || (r === 6 && c === 12) || (r === 12 && c === 8) || (r === 8 && c === 2)) {{
           cell.classList.add('safe-star');
-        }
+        }}
 
         boardEl.appendChild(cell);
-        cellMap[`${r},${c}`] = cell;
-      }
-    }
+        cellMap[`${{r}},${{c}}`] = cell;
+      }}
+    }}
     setDicePips(6, true);
-  }
+  }}
 
-  function createYard(color) {
+  function createYard(color) {{
     const yard = document.createElement('div');
-    yard.className = `yard yard-${color}`;
-    const gridPos = { red: [1, 1], green: [1, 10], blue: [10, 1], yellow: [10, 10] }[color];
-    yard.style.gridRow = `${gridPos[0]} / span 6`;
-    yard.style.gridColumn = `${gridPos[1]} / span 6`;
+    yard.className = `yard yard-${{color}}`;
+    const gridPos = {{ red: [1, 1], green: [1, 10], blue: [10, 1], yellow: [10, 10] }}[color];
+    yard.style.gridRow = `${{gridPos[0]}} / span 6`;
+    yard.style.gridColumn = `${{gridPos[1]}} / span 6`;
 
     const inner = document.createElement('div');
     inner.className = 'yard-inner';
     yardSlotMap[color] = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 4; i++) {{
       const slot = document.createElement('div');
       slot.className = 'yard-slot';
       inner.appendChild(slot);
       yardSlotMap[color].push(slot);
-    }
+    }}
     yard.appendChild(inner);
     boardEl.appendChild(yard);
-  }
+  }}
 
-  function addLog(msg, color = '#64748b') {
-    const item = document.createElement('div');
-    item.className = 'log-item';
-    item.style.borderLeftColor = color;
-    item.textContent = msg;
-    logFeedEl.prepend(item);
-  }
+  function renderLogs() {{
+    logFeedEl.innerHTML = '';
+    logHistory.forEach(entry => {{
+      const item = document.createElement('div');
+      item.className = 'log-item';
+      item.style.borderLeftColor = entry.color || '#64748b';
+      item.textContent = entry.msg;
+      logFeedEl.appendChild(item);
+    }});
+  }}
 
-  function getGlobalIndex(color, step) {
+  function addLog(msg, color = '#64748b') {{
+    logHistory.unshift({{ msg, color }});
+    logHistory = logHistory.slice(0, 50);
+    renderLogs();
+  }}
+
+  function getGlobalIndex(color, step) {{
     if (step < 0 || step > 50) return -1;
     return (START_OFFSETS[color] + step) % 52;
-  }
+  }}
 
-  function getCoordsForToken(color, step) {
+  function getCoordsForToken(color, step) {{
     if (step < 0 || step >= 56) return null;
     if (step <= 50) return MAIN_TRACK[getGlobalIndex(color, step)];
     return HOME_STRETCH[color][step - 51];
-  }
+  }}
 
-  function renderTokens(movableIndices = []) {
+  function canCurrentUserControl(player) {{
+    if (!player || player.isCPU) return false;
+    if (!IS_ONLINE) return true;
+    if (MP_ROLE === 'host') return player.slot_type === 'human';
+    if (MP_ROLE === 'guest') return player.slot_type === 'invite';
+    return true;
+  }}
+
+  function renderTokens(movableIndices = []) {{
     document.querySelectorAll('.token').forEach(el => el.remove());
-    const cellOccupancy = {};
+    const cellOccupancy = {{}};
+    const activePlayer = players[currentTurn];
+    const controllable = canCurrentUserControl(activePlayer);
 
-    players.forEach((p, pIdx) => {
-      p.tokens.forEach((step, tIdx) => {
+    players.forEach((p, pIdx) => {{
+      p.tokens.forEach((step, tIdx) => {{
         if (step === 56) return;
         const tokenEl = document.createElement('div');
-        tokenEl.className = `token token-${p.color}`;
+        tokenEl.className = `token token-${{p.color}}`;
 
-        if (pIdx === currentTurn && phase === 'SELECT_TOKEN' && movableIndices.includes(tIdx)) {
+        if (controllable && pIdx === currentTurn && phase === 'SELECT_TOKEN' && movableIndices.includes(tIdx)) {{
           tokenEl.classList.add('movable');
           tokenEl.onclick = () => executeMove(tIdx);
-        }
+        }}
 
-        if (step === -1) {
+        if (step === -1) {{
           yardSlotMap[p.color][tIdx].appendChild(tokenEl);
-        } else {
+        }} else {{
           const [r, c] = getCoordsForToken(p.color, step);
-          const key = `${r},${c}`;
+          const key = `${{r}},${{c}}`;
           if (!cellOccupancy[key]) cellOccupancy[key] = [];
           cellOccupancy[key].push(tokenEl);
           cellMap[key].appendChild(tokenEl);
-        }
-      });
-    });
+        }}
+      }});
+    }});
 
-    Object.values(cellOccupancy).forEach(list => {
-      if (list.length > 1) {
-        list.forEach((el, i) => {
-          if (i < 4) el.classList.add(`cluster-${i + 1}`);
-        });
-      }
-    });
-  }
+    Object.values(cellOccupancy).forEach(list => {{
+      if (list.length > 1) {{
+        list.forEach((el, i) => {{
+          if (i < 4) el.classList.add(`cluster-${{i + 1}}`);
+        }});
+      }}
+    }});
+  }}
 
-  function renderPlayers() {
+  function renderPlayers() {{
     playerListEl.innerHTML = '';
-    players.forEach((p, idx) => {
+    players.forEach((p, idx) => {{
       const homeCount = p.tokens.filter(s => s === 56).length;
       const row = document.createElement('div');
-      row.className = `player-row ${idx === currentTurn && phase !== 'GAME_OVER' ? 'active' : ''}`;
+      row.className = `player-row ${{idx === currentTurn && phase !== 'GAME_OVER' ? 'active' : ''}}`;
       const rankIdx = winners.indexOf(p.color);
-      const statusText = rankIdx !== -1 ? `🏆 #${rankIdx + 1}` : `${homeCount}/4 Home`;
+      const statusText = rankIdx !== -1 ? `🏆 #${{rankIdx + 1}}` : `${{homeCount}}/4 Home`;
+
+      let badgeClass = p.isCPU ? 'cpu' : 'human';
+      let badgeLabel = p.isCPU ? 'CPU' : (p.slot_type === 'invite' && !p.joined ? 'Invite Seat' : 'Human');
+      if (p.slot_type === 'invite' && !p.joined) badgeClass = 'invite';
 
       row.innerHTML = `
         <div class="p-info">
-          <div class="p-dot" style="background: var(--${p.color})"></div>
-          <span class="p-name">${p.name}</span>
-          <span class="p-badge ${p.isCPU ? 'cpu' : 'human'}">${p.isCPU ? 'CPU' : 'Human'}</span>
+          <div class="p-dot" style="background: var(--${{p.color}})"></div>
+          <span class="p-name">${{p.name}}</span>
+          <span class="p-badge ${{badgeClass}}">${{badgeLabel}}</span>
         </div>
-        <span class="p-score">${statusText}</span>
+        <span class="p-score">${{statusText}}</span>
       `;
       playerListEl.appendChild(row);
-    });
-    undoBtn.disabled = !lastSnapshot || phase === 'ANIMATING' || phase === 'GAME_OVER';
-  }
+    }});
+    undoBtn.disabled = IS_ONLINE || !lastSnapshot || phase === 'ANIMATING' || phase === 'GAME_OVER';
+  }}
 
-  function showWinnerScreen() {
+  function showWinnerScreen() {{
     const champ = players.find(p => p.color === winners[0]);
-    document.getElementById('winnerTitle').textContent = `${champ.name} Wins!`;
-    const orderText = winners.map((col, i) => `#${i + 1} ${players.find(p => p.color === col).name}`).join(' • ');
+    if (!champ) return;
+    document.getElementById('winnerTitle').textContent = `${{champ.name}} Wins!`;
+    const orderText = winners.map((col, i) => `#${{i + 1}} ${{players.find(p => p.color === col).name}}`).join(' • ');
     document.getElementById('winnerSub').textContent = orderText;
     winnerBanner.classList.remove('hidden');
-  }
+  }}
 
-  function getMovableTokens(player, roll) {
+  function getMovableTokens(player, roll) {{
+    if (!player || !roll) return [];
     const valid = [];
-    player.tokens.forEach((step, idx) => {
+    player.tokens.forEach((step, idx) => {{
       if (step === -1 && roll === 6) valid.push(idx);
       else if (step >= 0 && step + roll <= 56) valid.push(idx);
-    });
+    }});
     return valid;
-  }
+  }}
 
-  function startTurn() {
-    if (winners.length >= 3) {
+  function startTurn() {{
+    if (winners.length >= 3) {{
       phase = 'GAME_OVER';
       statusEl.textContent = `Match Complete!`;
       rollBtn.disabled = true;
       diceBtn.disabled = true;
       renderPlayers();
       showWinnerScreen();
+      pushRoomState();
       return;
-    }
+    }}
 
     const p = players[currentTurn];
-    if (winners.includes(p.color)) {
+    if (winners.includes(p.color)) {{
       nextPlayer();
       return;
-    }
+    }}
 
     phase = 'WAIT_ROLL';
     diceValue = null;
     renderPlayers();
     renderTokens();
 
-    if (p.isCPU) {
+    const controllable = canCurrentUserControl(p);
+    if (p.isCPU) {{
       rollBtn.disabled = true;
       diceBtn.disabled = true;
-      statusEl.textContent = `${p.name} (CPU) rolling...`;
-      setTimeout(handleRoll, delay(620));
-    } else {
+      statusEl.textContent = `${{p.name}} (CPU) rolling...`;
+      if (!IS_ONLINE || MP_ROLE === 'host') {{
+        setTimeout(handleRoll, delay(620));
+      }}
+    }} else if (controllable) {{
       rollBtn.disabled = false;
       diceBtn.disabled = false;
-      statusEl.textContent = `${p.name}'s turn — Roll dice or press Space`;
-    }
-  }
+      statusEl.textContent = `${{p.name}}'s turn — Roll dice or press Space`;
+    }} else {{
+      rollBtn.disabled = true;
+      diceBtn.disabled = true;
+      statusEl.textContent = `Waiting for ${{p.name}} to roll...`;
+    }}
+    pushRoomState();
+  }}
 
-  function nextPlayer() {
+  function nextPlayer() {{
     consecutiveSixes = 0;
     currentTurn = (currentTurn + 1) % 4;
     startTurn();
-  }
+  }}
 
-  function handleRoll() {
-    if (phase !== 'WAIT_ROLL') return;
+  function handleRoll() {{
+    const p = players[currentTurn];
+    if (phase !== 'WAIT_ROLL' || (!p.isCPU && !canCurrentUserControl(p))) return;
+
     phase = 'ANIMATING';
     rollBtn.disabled = true;
     diceBtn.disabled = true;
@@ -1044,227 +1234,213 @@ LUDO_HTML = """
     sfx.roll();
 
     let ticks = 0;
-    const anim = setInterval(() => {
+    const anim = setInterval(() => {{
       setDicePips(Math.floor(Math.random() * 6) + 1, false);
       ticks++;
-      if (ticks >= 8) {
+      if (ticks >= 8) {{
         clearInterval(anim);
         diceBtn.classList.remove('rolling');
         finalizeRoll();
-      }
-    }, delay(55));
-  }
+      }}
+    }}, delay(55));
+  }}
 
-  function finalizeRoll() {
+  function finalizeRoll() {{
     const p = players[currentTurn];
     diceValue = Math.floor(Math.random() * 6) + 1;
     setDicePips(diceValue, diceValue === 6);
 
-    if (diceValue === 6) {
+    if (diceValue === 6) {{
       consecutiveSixes++;
-      if (consecutiveSixes === 3) {
-        addLog(`${p.name} rolled three 6s! Turn forfeited.`, `var(--${p.color})`);
-        statusEl.textContent = `Three 6s! ${p.name} forfeits turn.`;
+      if (consecutiveSixes === 3) {{
+        addLog(`${{p.name}} rolled three 6s! Turn forfeited.`, `var(--${{p.color}})`);
+        statusEl.textContent = `Three 6s! ${{p.name}} forfeits turn.`;
+        pushRoomState();
         setTimeout(nextPlayer, delay(900));
         return;
-      }
-    } else {
+      }}
+    }} else {{
       consecutiveSixes = 0;
-    }
+    }}
 
     const movable = getMovableTokens(p, diceValue);
-    addLog(`${p.name} rolled ${diceValue}.`, `var(--${p.color})`);
+    addLog(`${{p.name}} rolled ${{diceValue}}.`, `var(--${{p.color}})`);
 
-    if (movable.length === 0) {
-      statusEl.textContent = `${p.name} rolled ${diceValue} — No valid move.`;
-      setTimeout(() => {
+    if (movable.length === 0) {{
+      statusEl.textContent = `${{p.name}} rolled ${{diceValue}} — No valid move.`;
+      pushRoomState();
+      setTimeout(() => {{
         if (diceValue === 6) startTurn();
         else nextPlayer();
-      }, delay(800));
+      }}, delay(800));
       return;
-    }
+    }}
 
     phase = 'SELECT_TOKEN';
-    if (p.isCPU) {
-      statusEl.textContent = `${p.name} (CPU) choosing token...`;
-      const chosenIdx = chooseCPUToken(p, movable, diceValue);
-      setTimeout(() => executeMove(chosenIdx), delay(460));
-    } else if (movable.length === 1) {
+    pushRoomState();
+
+    if (p.isCPU) {{
+      statusEl.textContent = `${{p.name}} (CPU) choosing token...`;
+      if (!IS_ONLINE || MP_ROLE === 'host') {{
+        const chosenIdx = chooseCPUToken(p, movable, diceValue);
+        setTimeout(() => executeMove(chosenIdx), delay(460));
+      }}
+    }} else if (!canCurrentUserControl(p)) {{
+      statusEl.textContent = `Waiting for ${{p.name}} to move (+${{diceValue}})...`;
+      renderTokens([]);
+    }} else if (movable.length === 1) {{
       statusEl.textContent = `Moving only valid token...`;
       setTimeout(() => executeMove(movable[0]), delay(300));
-    } else {
-      statusEl.textContent = `${p.name}: Tap a glowing token (+${diceValue})`;
+    }} else {{
+      statusEl.textContent = `${{p.name}}: Tap a glowing token (+${{diceValue}})`;
       renderTokens(movable);
-    }
-  }
+    }}
+  }}
 
-  function chooseCPUToken(player, movable, roll) {
-    if (difficulty === 'easy') {
-      return movable[Math.floor(Math.random() * movable.length)];
-    }
-
+  function chooseCPUToken(player, movable, roll) {{
+    if (difficulty === 'easy') return movable[Math.floor(Math.random() * movable.length)];
     let bestToken = movable[0];
     let bestScore = -9999;
 
-    movable.forEach(tIdx => {
+    movable.forEach(tIdx => {{
       const currStep = player.tokens[tIdx];
       const nextStep = currStep === -1 ? 0 : currStep + roll;
       let score = 0;
-
       if (nextStep === 56) score += 130;
       if (currStep === -1) score += (difficulty === 'hard' ? 90 : 70);
-
-      if (nextStep >= 0 && nextStep <= 50) {
+      if (nextStep >= 0 && nextStep <= 50) {{
         const gIdx = getGlobalIndex(player.color, nextStep);
-        if (!SAFE_INDICES.has(gIdx)) {
+        if (!SAFE_INDICES.has(gIdx)) {{
           const hits = countOpponentsAtGlobal(player.color, gIdx);
           if (hits > 0) score += (difficulty === 'hard' ? 150 : 110) * hits;
-        } else {
+        }} else {{
           score += 48;
-        }
-      }
-
+        }}
+      }}
       if (currStep <= 50 && nextStep > 50) score += 80;
-
-      if (difficulty === 'hard' && currStep >= 0 && currStep <= 50) {
+      if (difficulty === 'hard' && currStep >= 0 && currStep <= 50) {{
         const currGlobal = getGlobalIndex(player.color, currStep);
-        if (!SAFE_INDICES.has(currGlobal) && isThreatened(player.color, currGlobal)) {
-          score += 65;
-        }
-        if (nextStep <= 50) {
+        if (!SAFE_INDICES.has(currGlobal) && isThreatened(player.color, currGlobal)) score += 65;
+        if (nextStep <= 50) {{
           const nextGlobal = getGlobalIndex(player.color, nextStep);
-          if (!SAFE_INDICES.has(nextGlobal) && isThreatened(player.color, nextGlobal)) {
-            score -= 60;
-          }
-        }
-      }
-
+          if (!SAFE_INDICES.has(nextGlobal) && isThreatened(player.color, nextGlobal)) score -= 60;
+        }}
+      }}
       score += nextStep * 0.45;
-      if (score > bestScore) {
-        bestScore = score;
-        bestToken = tIdx;
-      }
-    });
-
+      if (score > bestScore) {{ bestScore = score; bestToken = tIdx; }}
+    }});
     return bestToken;
-  }
+  }}
 
-  function countOpponentsAtGlobal(myColor, globalIdx) {
+  function countOpponentsAtGlobal(myColor, globalIdx) {{
     let count = 0;
-    players.forEach(p => {
+    players.forEach(p => {{
       if (p.color === myColor) return;
-      p.tokens.forEach(s => {
+      p.tokens.forEach(s => {{
         if (s >= 0 && s <= 50 && getGlobalIndex(p.color, s) === globalIdx) count++;
-      });
-    });
+      }});
+    }});
     return count;
-  }
+  }}
 
-  function isThreatened(myColor, globalIdx) {
-    for (const p of players) {
+  function isThreatened(myColor, globalIdx) {{
+    for (const p of players) {{
       if (p.color === myColor) continue;
-      for (const s of p.tokens) {
-        if (s >= 0 && s <= 50) {
+      for (const s of p.tokens) {{
+        if (s >= 0 && s <= 50) {{
           const oppG = getGlobalIndex(p.color, s);
           const dist = (globalIdx - oppG + 52) % 52;
           if (dist >= 1 && dist <= 6) return true;
-        }
-      }
-    }
+        }}
+      }}
+    }}
     return false;
-  }
+  }}
 
-  function executeMove(tokenIdx) {
+  function executeMove(tokenIdx) {{
     if (phase !== 'SELECT_TOKEN') return;
     const p = players[currentTurn];
 
-    // Save undo snapshot for human players
-    if (!p.isCPU) {
-      lastSnapshot = {
-        players: players.map(pl => ({ ...pl, tokens: [...pl.tokens] })),
-        currentTurn,
-        diceValue,
-        consecutiveSixes,
-        winners: [...winners]
-      };
-    }
+    if (!IS_ONLINE && !p.isCPU) {{
+      lastSnapshot = {{
+        players: players.map(pl => ({{ ...pl, tokens: [...pl.tokens] }})),
+        currentTurn, diceValue, consecutiveSixes, winners: [...winners]
+      }};
+    }}
 
     phase = 'ANIMATING';
     const startStep = p.tokens[tokenIdx];
 
-    if (startStep === -1) {
+    if (startStep === -1) {{
       p.tokens[tokenIdx] = 0;
       sfx.deploy();
       renderTokens();
-      addLog(`${p.name} deployed a token!`, `var(--${p.color})`);
+      addLog(`${{p.name}} deployed a token!`, `var(--${{p.color}})`);
       setTimeout(() => afterMove(tokenIdx, false), delay(280));
       return;
-    }
+    }}
 
     let stepsRemaining = diceValue;
-    const hop = setInterval(() => {
+    const hop = setInterval(() => {{
       p.tokens[tokenIdx]++;
       stepsRemaining--;
       sfx.step();
       renderTokens();
 
-      if (stepsRemaining <= 0) {
+      if (stepsRemaining <= 0) {{
         clearInterval(hop);
         resolveLanding(tokenIdx);
-      }
-    }, delay(145));
-  }
+      }}
+    }}, delay(145));
+  }}
 
-  function resolveLanding(tokenIdx) {
+  function resolveLanding(tokenIdx) {{
     const p = players[currentTurn];
     const finalStep = p.tokens[tokenIdx];
     let bonusRoll = false;
 
-    if (finalStep === 56) {
+    if (finalStep === 56) {{
       sfx.home();
       bonusRoll = true;
-      addLog(`${p.name} brought a token HOME! (+Bonus)`, `var(--${p.color})`);
-      if (p.tokens.every(s => s === 56) && !winners.includes(p.color)) {
+      addLog(`${{p.name}} brought a token HOME! (+Bonus)`, `var(--${{p.color}})`);
+      if (p.tokens.every(s => s === 56) && !winners.includes(p.color)) {{
         winners.push(p.color);
         sfx.win();
-        addLog(`🏆 ${p.name} finished #${winners.length}!`, `var(--${p.color})`);
-      }
-    } else if (finalStep >= 0 && finalStep <= 50) {
+        addLog(`🏆 ${{p.name}} finished #${{winners.length}}!`, `var(--${{p.color}})`);
+      }}
+    }} else if (finalStep >= 0 && finalStep <= 50) {{
       const gIdx = getGlobalIndex(p.color, finalStep);
-      if (!SAFE_INDICES.has(gIdx)) {
-        players.forEach(opp => {
+      if (!SAFE_INDICES.has(gIdx)) {{
+        players.forEach(opp => {{
           if (opp.color === p.color) return;
-          opp.tokens.forEach((oppStep, idx) => {
-            if (oppStep >= 0 && oppStep <= 50 && getGlobalIndex(opp.color, oppStep) === gIdx) {
+          opp.tokens.forEach((oppStep, idx) => {{
+            if (oppStep >= 0 && oppStep <= 50 && getGlobalIndex(opp.color, oppStep) === gIdx) {{
               opp.tokens[idx] = -1;
               bonusRoll = true;
               sfx.capture();
-              addLog(`💥 ${p.name} captured ${opp.name}! (+Bonus)`, `var(--${p.color})`);
-            }
-          });
-        });
-      }
-    }
+              addLog(`💥 ${{p.name}} captured ${{opp.name}}! (+Bonus)`, `var(--${{p.color}})`);
+            }}
+          }});
+        }});
+      }}
+    }}
 
     renderTokens();
     renderPlayers();
     setTimeout(() => afterMove(tokenIdx, bonusRoll), delay(250));
-  }
+  }}
 
-  function afterMove(tokenIdx, bonusRoll) {
+  function afterMove(tokenIdx, bonusRoll) {{
     const p = players[currentTurn];
-    if (winners.includes(p.color)) {
+    if (winners.includes(p.color)) {{
       nextPlayer();
       return;
-    }
-    if (diceValue === 6 || bonusRoll) {
-      startTurn();
-    } else {
-      nextPlayer();
-    }
-  }
+    }}
+    if (diceValue === 6 || bonusRoll) startTurn();
+    else nextPlayer();
+  }}
 
-  function startNewMatch() {
+  function startNewMatch() {{
     const preset = document.getElementById('seatPreset').value;
     const p1Name = document.getElementById('p1Name').value.trim() || 'Abuzar';
     const p2Name = document.getElementById('p2Name').value.trim() || 'Player 2';
@@ -1273,61 +1449,60 @@ LUDO_HTML = """
     document.getElementById('diffBadge').textContent =
       difficulty.charAt(0).toUpperCase() + difficulty.slice(1) + ' AI';
 
-    if (preset === 'diag') {
+    if (preset === 'diag') {{
       players = [
-        { color: 'red', name: p1Name, isCPU: false, tokens: [-1, -1, -1, -1] },
-        { color: 'green', name: 'CPU Green', isCPU: true, tokens: [-1, -1, -1, -1] },
-        { color: 'yellow', name: p2Name, isCPU: false, tokens: [-1, -1, -1, -1] },
-        { color: 'blue', name: 'CPU Blue', isCPU: true, tokens: [-1, -1, -1, -1] }
+        {{ color: 'red', name: p1Name, isCPU: false, tokens: [-1, -1, -1, -1], slot_type: 'human' }},
+        {{ color: 'green', name: 'CPU Green', isCPU: true, tokens: [-1, -1, -1, -1], slot_type: 'cpu' }},
+        {{ color: 'yellow', name: p2Name, isCPU: false, tokens: [-1, -1, -1, -1], slot_type: 'human' }},
+        {{ color: 'blue', name: 'CPU Blue', isCPU: true, tokens: [-1, -1, -1, -1], slot_type: 'cpu' }}
       ];
-    } else {
+    }} else {{
       players = [
-        { color: 'red', name: p1Name, isCPU: false, tokens: [-1, -1, -1, -1] },
-        { color: 'green', name: p2Name, isCPU: false, tokens: [-1, -1, -1, -1] },
-        { color: 'yellow', name: 'CPU Yellow', isCPU: true, tokens: [-1, -1, -1, -1] },
-        { color: 'blue', name: 'CPU Blue', isCPU: true, tokens: [-1, -1, -1, -1] }
+        {{ color: 'red', name: p1Name, isCPU: false, tokens: [-1, -1, -1, -1], slot_type: 'human' }},
+        {{ color: 'green', name: p2Name, isCPU: false, tokens: [-1, -1, -1, -1], slot_type: 'human' }},
+        {{ color: 'yellow', name: 'CPU Yellow', isCPU: true, tokens: [-1, -1, -1, -1], slot_type: 'cpu' }},
+        {{ color: 'blue', name: 'CPU Blue', isCPU: true, tokens: [-1, -1, -1, -1], slot_type: 'cpu' }}
       ];
-    }
+    }}
 
     winners = [];
     currentTurn = 0;
     consecutiveSixes = 0;
     lastSnapshot = null;
-    logFeedEl.innerHTML = '';
+    logHistory = [];
     winnerBanner.classList.add('hidden');
     setupModal.classList.add('hidden');
 
-    addLog(`Match started (${difficulty.toUpperCase()} AI).`, '#38bdf8');
+    addLog(`Match started (${{difficulty.toUpperCase()}} AI).`, '#38bdf8');
     startTurn();
-  }
+  }}
 
-  // Event Bindings
-  document.getElementById('seatPreset').addEventListener('change', (e) => {
+  document.getElementById('seatPreset').addEventListener('change', (e) => {{
     const isDiag = e.target.value === 'diag';
     document.getElementById('p1Label').textContent = 'Player 1 (Red)';
     document.getElementById('p2Label').textContent = isDiag ? 'Player 2 (Yellow)' : 'Player 2 (Green)';
-  });
+  }});
 
   document.getElementById('startMatchBtn').addEventListener('click', startNewMatch);
   document.getElementById('playAgainBtn').addEventListener('click', startNewMatch);
-  document.getElementById('bannerSetupBtn').addEventListener('click', () => {
+  document.getElementById('bannerSetupBtn').addEventListener('click', () => {{
     winnerBanner.classList.add('hidden');
     setupModal.classList.remove('hidden');
-  });
+  }});
   document.getElementById('openSetupBtn').addEventListener('click', () => setupModal.classList.remove('hidden'));
 
-  document.getElementById('speedToggle').addEventListener('click', (e) => {
+  document.getElementById('speedToggle').addEventListener('click', (e) => {{
     fastMode = !fastMode;
     e.target.textContent = fastMode ? '⚡ 2x' : '⚡ 1x';
-  });
+  }});
 
-  document.getElementById('soundToggle').addEventListener('click', (e) => {
+  document.getElementById('soundToggle').addEventListener('click', (e) => {{
     soundEnabled = !soundEnabled;
     e.target.textContent = soundEnabled ? '🔊' : '🔇';
-  });
+  }});
 
-  undoBtn.addEventListener('click', () => {
-    if (!lastSnapshot || phase === 'ANIMATING') return;
+  undoBtn.addEventListener('click', () => {{
+    if (IS_ONLINE || !lastSnapshot || phase === 'ANIMATING') return;
     players = lastSnapshot.players;
     currentTurn = lastSnapshot.currentTurn;
     diceValue = lastSnapshot.diceValue;
@@ -1338,24 +1513,34 @@ LUDO_HTML = """
     const movable = getMovableTokens(players[currentTurn], diceValue);
     renderPlayers();
     renderTokens(movable);
-    statusEl.textContent = `Undid move — Tap a token (+${diceValue})`;
-  });
+    statusEl.textContent = `Undid move — Tap a token (+${{diceValue}})`;
+  }});
 
   rollBtn.addEventListener('click', handleRoll);
   diceBtn.addEventListener('click', handleRoll);
 
-  document.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' && phase === 'WAIT_ROLL' && !players[currentTurn]?.isCPU) {
+  document.addEventListener('keydown', (e) => {{
+    if (e.code === 'Space' && phase === 'WAIT_ROLL' && canCurrentUserControl(players[currentTurn])) {{
       e.preventDefault();
       handleRoll();
-    }
-  });
+    }}
+  }});
 
   buildBoardDOM();
-})();
+
+  if (IS_ONLINE && INITIAL_ROOM) {{
+    setupModal.classList.add('hidden');
+    difficulty = INITIAL_ROOM.difficulty || 'medium';
+    document.getElementById('diffBadge').textContent =
+      difficulty.charAt(0).toUpperCase() + difficulty.slice(1) + ' AI';
+    document.getElementById('playersCardTitle').textContent = `Live Room ${{ACTIVE_ROOM_ID}}`;
+    applyRemoteState(INITIAL_ROOM);
+    startTurn();
+  }}
+}})();
 </script>
 </body>
 </html>
 """
 
-components.html(LUDO_HTML, height=690, scrolling=False)
+components.html(LUDO_HTML, height=710, scrolling=False)
